@@ -1,0 +1,388 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Akeyless Gateway on EC2 behind CloudFront HTTPS, using default VPC/subnet automatically
+
+Parameters:
+  ClusterName:
+    Type: String
+    Default: AWS GW using CFS
+
+  GatewayAccessId:
+    Type: String
+    Default: p-b1oiinmufp2gwm
+
+  DelegatedAccessId:
+    Type: String
+    Default: p-qb98szwk2ry3am
+
+  DelegatedAccessName:
+    Type: String
+    Default: akeyless admin
+
+  GatewayAccessType:
+    Type: String
+    Default: aws_iam
+
+  InstanceType:
+    Type: String
+    Default: t3.medium
+
+  KeyName:
+    Type: String
+    Default: ""
+    Description: Optional EC2 key pair name. Leave empty to use SSM Session Manager only.
+    
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  LookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LookupDefaultNetworkingAndCloudFrontPrefixList
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeManagedPrefixLists
+                Resource: "*"
+
+  LookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LookupRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import urllib.request
+
+          ec2 = boto3.client("ec2")
+
+          def respond(event, context, status, data, reason=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch Log Stream: {context.log_stream_name}",
+                  "PhysicalResourceId": "akeyless-default-networking-lookup",
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode("utf-8")
+
+              req = urllib.request.Request(
+                  event["ResponseURL"],
+                  data=body,
+                  headers={"content-type": "", "content-length": str(len(body))},
+                  method="PUT",
+              )
+
+              with urllib.request.urlopen(req) as response:
+                  response.read()
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      respond(event, context, "SUCCESS", {})
+                      return
+
+                  vpcs = ec2.describe_vpcs(
+                      Filters=[{"Name": "is-default", "Values": ["true"]}]
+                  )["Vpcs"]
+
+                  if not vpcs:
+                      raise Exception("No default VPC found in this region.")
+
+                  vpc_id = vpcs[0]["VpcId"]
+
+                  subnets = ec2.describe_subnets(
+                      Filters=[
+                          {"Name": "vpc-id", "Values": [vpc_id]},
+                          {"Name": "default-for-az", "Values": ["true"]},
+                      ]
+                  )["Subnets"]
+
+                  if not subnets:
+                      raise Exception(f"No default subnet found in default VPC {vpc_id}.")
+
+                  public_subnets = [s for s in subnets if s.get("MapPublicIpOnLaunch")]
+                  selected_subnet = public_subnets[0] if public_subnets else subnets[0]
+
+                  prefix_lists = ec2.describe_managed_prefix_lists(
+                      Filters=[
+                          {
+                              "Name": "prefix-list-name",
+                              "Values": ["com.amazonaws.global.cloudfront.origin-facing"],
+                          }
+                      ]
+                  )["PrefixLists"]
+
+                  if not prefix_lists:
+                      raise Exception("CloudFront origin-facing managed prefix list not found.")
+
+                  respond(
+                      event,
+                      context,
+                      "SUCCESS",
+                      {
+                          "VpcId": vpc_id,
+                          "SubnetId": selected_subnet["SubnetId"],
+                          "CloudFrontPrefixListId": prefix_lists[0]["PrefixListId"],
+                      },
+                  )
+
+              except Exception as e:
+                  respond(event, context, "FAILED", {}, str(e))
+
+  LookupDefaultNetworking:
+    Type: Custom::LookupDefaultNetworking
+    Properties:
+      ServiceToken: !GetAtt LookupFunction.Arn
+
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+      - PolicyName: akeyless-multi-vault-governance-aws-sm
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: VisualEditor0
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+                - secretsmanager:DescribeSecret
+                - secretsmanager:ListSecrets
+                - secretsmanager:UpdateSecret
+                - secretsmanager:CreateSecret
+                - secretsmanager:DeleteSecret
+                - secretsmanager:PutSecretValue
+                - secretsmanager:TagResource
+                - secretsmanager:UntagResource
+                - secretsmanager:UpdateSecretVersionStage
+                - secretsmanager:ListSecretVersionIds
+                - kms:ListKeys
+                - kms:ListAliases
+              Resource: "*"
+
+  GatewayInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref GatewayRole
+
+  GatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Akeyless Gateway EC2 security group
+      VpcId: !GetAtt LookupDefaultNetworking.VpcId
+      SecurityGroupIngress:
+        - Description: SSH from anywhere - optional, restrict/remove in production
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+        - Description: Akeyless Gateway HTTP from CloudFront only
+          IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourcePrefixListId: !GetAtt LookupDefaultNetworking.CloudFrontPrefixListId
+
+      SecurityGroupEgress:
+        - Description: Allow all outbound
+          IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  GatewayInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT20M
+    Metadata:
+      AWS::CloudFormation::Init:
+        config: {}
+    Properties:
+      ImageId: !Sub "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref GatewayInstanceProfile
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      NetworkInterfaces:
+        - DeviceIndex: 0
+          SubnetId: !GetAtt LookupDefaultNetworking.SubnetId
+          GroupSet:
+            - !Ref GatewaySecurityGroup
+          AssociatePublicIpAddress: true
+      Tags:
+        - Key: Name
+          Value: !Sub akeyless-gateway-${AWS::StackName}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+
+          exec > >(tee /var/log/akeyless-bootstrap.log | logger -t akeyless-bootstrap -s 2>/dev/console) 2>&1
+
+          signal_success() {
+            /opt/aws/bin/cfn-signal \
+              --exit-code 0 \
+              --stack ${AWS::StackName} \
+              --resource GatewayInstance \
+              --region ${AWS::Region}
+          }
+
+          signal_failure() {
+            /opt/aws/bin/cfn-signal \
+              --exit-code 1 \
+              --stack ${AWS::StackName} \
+              --resource GatewayInstance \
+              --region ${AWS::Region}
+          }
+
+          trap signal_failure ERR
+
+          dnf update -y
+
+          # Do not install "curl" on AL2023. curl-minimal is already present and conflicts with curl.
+          dnf install -y docker git aws-cfn-bootstrap
+
+          systemctl enable --now docker
+
+          until docker info >/dev/null 2>&1; do
+            sleep 2
+          done
+
+          usermod -aG docker ec2-user
+
+          mkdir -p /usr/local/lib/docker/cli-plugins
+
+          curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+          docker compose version
+
+          cd /home/ec2-user
+
+          if [ ! -d /home/ec2-user/akeyless-gateway ]; then
+            git clone https://github.com/akeylesslabs/docker-compose.git akeyless-gateway
+          fi
+
+          chown -R ec2-user:ec2-user /home/ec2-user/akeyless-gateway
+
+          cd /home/ec2-user/akeyless-gateway
+
+          cp gateway.env gateway.env.bak
+
+          sed -i 's|^CLUSTER_NAME=.*|CLUSTER_NAME="${ClusterName}"|' gateway.env
+          sed -i 's|^GATEWAY_ACCESS_ID=.*|GATEWAY_ACCESS_ID="${GatewayAccessId}"|' gateway.env
+          sed -i 's|^GATEWAY_ACCESS_TYPE=.*|GATEWAY_ACCESS_TYPE="${GatewayAccessType}"|' gateway.env
+          sed -i 's|^ENABLE_TLS_CONFIGURE=.*|ENABLE_TLS_CONFIGURE="false"|' gateway.env
+          sed -i 's|^GATEWAY_ACCESS_KEY=|#GATEWAY_ACCESS_KEY=|' gateway.env
+          sed -i 's|^ALLOWED_ACCESS_PERMISSIONS=.*|ALLOWED_ACCESS_PERMISSIONS='\''[{"name":"${DelegatedAccessName}","access_id":"${DelegatedAccessId}","permissions":["admin"]}]'\''|' gateway.env
+
+          docker compose --profile gateway up -d
+
+          docker ps
+
+          signal_success
+
+  GatewayCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn:
+      - GatewayInstance
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub Akeyless Gateway ${AWS::StackName}
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: AkeylessGatewayEC2Origin
+            DomainName: !GetAtt GatewayInstance.PublicDnsName
+            CustomOriginConfig:
+              HTTPPort: 8000
+              HTTPSPort: 443
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 5
+
+        DefaultCacheBehavior:
+          TargetOriginId: AkeylessGatewayEC2Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: false
+
+          # AWS managed policy: CachingDisabled
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+
+          # AWS managed policy: AllViewerExceptHostHeader
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+Outputs:
+  GatewayRoleArn:
+    Description: IAM role ARN used by the EC2 instance. Use this when configuring the Akeyless AWS IAM auth method.
+    Value: !GetAtt GatewayRole.Arn
+
+  DefaultVpcId:
+    Value: !GetAtt LookupDefaultNetworking.VpcId
+
+  DefaultSubnetId:
+    Value: !GetAtt LookupDefaultNetworking.SubnetId
+
+  CloudFrontOriginFacingPrefixListId:
+    Value: !GetAtt LookupDefaultNetworking.CloudFrontPrefixListId
+
+  InstanceId:
+    Value: !Ref GatewayInstance
+
+  InstancePublicDns:
+    Value: !GetAtt GatewayInstance.PublicDnsName
+
+  InstancePublicIp:
+    Value: !GetAtt GatewayInstance.PublicIp
+
+  CloudFrontDomainName:
+    Value: !GetAtt GatewayCloudFrontDistribution.DomainName
+
+  GatewayHttpsUrl:
+    Value: !Sub
+      - https://${DomainName}
+      - DomainName: !GetAtt GatewayCloudFrontDistribution.DomainName
